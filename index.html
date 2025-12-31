@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Book Reader</title>
+
+<style>
+:root {
+  --bg:#0b0b0d;
+  --card:#1c1c1e;
+  --accent:#0a84ff;
+  --text:#ffffff;
+  --muted:#8e8e93;
+}
+
+body { margin:0; font-family:-apple-system,BlinkMacSystemFont; background:var(--bg); color:var(--text); }
+
+header { padding:16px; font-size:20px; font-weight:600; text-align:center; }
+
+section { padding:16px; }
+
+.card { background:var(--card); border-radius:14px; padding:14px; margin-bottom:16px; }
+
+select,input,button { width:100%; padding:12px; border-radius:10px; border:none; font-size:16px; background:#2c2c2e; color:white; }
+
+button { background:var(--accent); font-weight:600; }
+
+.controls { display:flex; gap:10px; }
+.controls button { flex:1; }
+
+.chapter { padding:10px; border-bottom:1px solid #2c2c2e; }
+.chapter:hover { background:#2c2c2e; }
+
+#reader { max-height:260px; overflow-y:auto; line-height:1.7; font-size:16px; }
+.word { opacity:0.5; }
+.word.active { opacity:1; background:rgba(10,132,255,0.3); border-radius:4px; padding:2px; }
+
+label { font-size:14px; color:var(--muted); display:block; margin-bottom:6px; }
+
+/* Progress Bar */
+#progressContainer { display:none; width:100%; background:#2c2c2e; border-radius:8px; overflow:hidden; margin-bottom:16px; }
+#progressBar { width:0%; height:12px; background:var(--accent); transition: width 0.2s; }
+#progressText { font-size:14px; color:var(--muted); text-align:center; margin-top:4px; }
+</style>
+</head>
+
+<body>
+
+<header>📖 Book Reader</header>
+
+<section class="card">
+  <input type="file" id="fileInput" accept=".txt,.pdf">
+</section>
+
+<section class="card">
+  <label>Voice</label>
+  <select id="voiceSelect"></select>
+  <label>Speed</label>
+  <input type="range" id="rate" min="0.5" max="1.2" step="0.05" value="1">
+</section>
+
+<section id="progressContainer" class="card">
+  <div id="progressBar"></div>
+  <div id="progressText">Loading book...</div>
+</section>
+
+<section class="card controls">
+  <button onclick="play()">▶ Play</button>
+  <button onclick="pause()">⏸ Pause</button>
+  <button onclick="stop()">⏹ Stop</button>
+</section>
+
+<section class="card">
+  <label>Now Reading</label>
+  <div id="reader"></div>
+</section>
+
+<section class="card">
+  <label>Chapters</label>
+  <div id="chapters"></div>
+</section>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+
+<script>
+let fullText="", chapters=[], currentIndex=0;
+let utterance, wakeLock=null;
+let words=[], currentWord=0;
+
+// ---------- PROGRESS ----------
+const progressContainer=document.getElementById("progressContainer");
+const progressBar=document.getElementById("progressBar");
+const progressText=document.getElementById("progressText");
+function showProgress(p,text){
+  progressContainer.style.display="block";
+  progressBar.style.width=p*100+"%";
+  progressText.textContent=text;
+}
+function hideProgress(){ progressContainer.style.display="none"; }
+
+// ---------- WAKE LOCK ----------
+async function keepAwake(){ try{ wakeLock=await navigator.wakeLock.request('screen'); }catch(e){} }
+
+// ---------- VOICES ----------
+function loadVoices(){
+  const select=document.getElementById("voiceSelect");
+  select.innerHTML="";
+  speechSynthesis.getVoices().sort((a,b)=>a.name.localeCompare(b.name)).forEach((v,i)=>{
+    const o=document.createElement("option");
+    o.value=i;
+    o.textContent=`${v.name} — ${v.lang}`;
+    select.appendChild(o);
+  });
+}
+speechSynthesis.onvoiceschanged=loadVoices;
+
+// ---------- FILE UPLOAD ----------
+fileInput.onchange=async e=>{
+  const f=e.target.files[0];
+  if(!f)return;
+
+  showProgress(0,"Starting book processing...");
+
+  if(f.type==="text/plain"){
+    fullText=await f.text();
+    processBook();
+  }
+
+  if(f.type==="application/pdf"){
+    const r=new FileReader();
+    r.onload=async()=>{
+      showProgress(0.1,"Loading PDF...");
+      const pdf=await pdfjsLib.getDocument(new Uint8Array(r.result)).promise;
+      let t="";
+      for(let i=1;i<=pdf.numPages;i++){
+        const p=await pdf.getPage(i);
+        const c=await p.getTextContent();
+        t+=c.items.map(i=>i.str).join(" ")+"\n";
+        showProgress(0.1 + i/pdf.numPages*0.7,`Reading page ${i} of ${pdf.numPages}...`);
+      }
+      fullText=t;
+      processBook();
+    };
+    r.readAsArrayBuffer(f);
+  }
+};
+
+// ---------- PROCESS BOOK ----------
+function processBook(){
+  showProgress(0.8,"Splitting chapters...");
+  chapters=fullText.split(/chapter\s+\d+/i);
+  currentIndex=0;
+  renderChapters();
+  renderText();
+  cache();
+  showProgress(1,"Book ready!");
+  setTimeout(hideProgress,500);
+}
+
+// ---------- RENDER TEXT ----------
+function renderText(){
+  const reader=document.getElementById("reader");
+  reader.innerHTML="";
+  words=chapters[currentIndex].split(/\s+/);
+  words.forEach((w,i)=>{
+    const s=document.createElement("span");
+    s.textContent=w+" ";
+    s.className="word";
+    s.id="w"+i;
+    reader.appendChild(s);
+  });
+  currentWord=0;
+}
+
+// ---------- AUDIO ----------
+function play(){
+  stop();
+  keepAwake();
+  utterance=new SpeechSynthesisUtterance(chapters[currentIndex]);
+  utterance.rate=rate.value;
+  utterance.voice=speechSynthesis.getVoices()[voiceSelect.value];
+
+  utterance.onboundary=e=>{
+    if(e.name==="word"){
+      const el=document.getElementById("w"+currentWord);
+      if(el){
+        document.querySelectorAll(".word.active").forEach(w=>w.classList.remove("active"));
+        el.classList.add("active");
+        el.scrollIntoView({block:"center"});
+      }
+      currentWord++;
+    }
+  };
+
+  utterance.onend=()=>{
+    currentIndex++;
+    save();
+    if(chapters[currentIndex]){
+      renderText();
+      play();
+    }
+  };
+
+  speechSynthesis.speak(utterance);
+}
+function pause(){ speechSynthesis.pause(); }
+function stop(){ speechSynthesis.cancel(); }
+
+// ---------- CHAPTERS ----------
+function renderChapters(){
+  const c=document.getElementById("chapters");
+  c.innerHTML="";
+  chapters.forEach((_,i)=>{
+    const d=document.createElement("div");
+    d.className="chapter";
+    d.textContent="Chapter "+(i+1);
+    d.onclick=()=>{currentIndex=i; save(); renderText(); play();}
+    c.appendChild(d);
+  });
+}
+
+// ---------- CACHE / OFFLINE ----------
+function cache(){
+  localStorage.setItem("book",JSON.stringify({fullText,chapters,currentIndex}));
+}
+function restore(){
+  const d=localStorage.getItem("book");
+  if(!d)return;
+  const b=JSON.parse(d);
+  fullText=b.fullText;
+  chapters=b.chapters;
+  currentIndex=b.currentIndex||0;
+}
+function save(){
+  localStorage.setItem("book",JSON.stringify({fullText,chapters,currentIndex}));
+}
+
+// ---------- INIT ----------
+window.onload=()=>{
+  loadVoices();
+  restore();
+  if(chapters.length){
+    renderChapters();
+    renderText();
+  }
+};
+</script>
+
+</body>
+</html>
